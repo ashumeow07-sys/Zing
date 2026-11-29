@@ -14,6 +14,7 @@ const API_URL = "https://myweather-1-apiz.onrender.com";
 const LIKES_KEY = "zing_liked_songs";
 const PLAYLISTS_KEY = "zing_playlists";
 const QUEUE_KEY = "zing_queue";
+const SONGS_PER_REQUEST = 1;
 
 const COVER_STYLES = [
   { color: "cover-one", emoji: "🌙" },
@@ -81,6 +82,8 @@ function CoverArt({ song, className = "" }) {
         <img
           src={song.artwork}
           alt={`${song.title} cover`}
+          loading="lazy"
+          decoding="async"
           onError={() => setFailed(true)}
         />
       ) : (
@@ -92,6 +95,11 @@ function CoverArt({ song, className = "" }) {
 
 export default function App() {
   const audioRef = useRef(null);
+
+  // Background loading controls
+  const backgroundLoadingRef = useRef(false);
+  const pendingNextRef = useRef(false);
+  const loadedOffsetRef = useRef(0);
 
   const [songs, setSongs] = useState([]);
   const [loadingSongs, setLoadingSongs] = useState(true);
@@ -192,48 +200,111 @@ export default function App() {
     localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
   }, [queue]);
 
+  // Load the first song immediately, then fetch remaining songs
+  // one at a time in the background.
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
 
-    async function loadSongs() {
+    async function loadSongsOneByOne() {
       setLoadingSongs(true);
       setLibraryError("");
+      backgroundLoadingRef.current = true;
+
+      let offset = 0;
 
       try {
-        const response = await fetch(`${API_URL}/catalog/songs`);
+        while (!cancelled) {
+          const response = await fetch(
+            `${API_URL}/catalog/songs?limit=${SONGS_PER_REQUEST}&offset=${offset}`,
+            { signal: controller.signal }
+          );
 
-        if (!response.ok) {
-          throw new Error("Could not load the music library.");
-        }
+          if (!response.ok) {
+            throw new Error("Could not load the music library.");
+          }
 
-        const data = await response.json();
+          const data = await response.json();
 
-        if (!Array.isArray(data)) {
-          throw new Error("Unexpected music library response.");
-        }
+          if (!Array.isArray(data)) {
+            throw new Error("Unexpected music library response.");
+          }
 
-        if (!cancelled) {
-          setSongs(data.map(mapBackendSong));
-          setCurrentSong(0);
+          // No more songs available
+          if (data.length === 0) {
+            break;
+          }
+
+          const newSongs = data.map((item, index) =>
+            mapBackendSong(item, offset + index)
+          );
+
+          if (cancelled) break;
+
+          // Append songs. Never replace the current library.
+          setSongs(previous => {
+            const existingIds = new Set(
+              previous.map(item => item.id)
+            );
+
+            const uniqueSongs = newSongs.filter(
+              item => !existingIds.has(item.id)
+            );
+
+            return [...previous, ...uniqueSongs];
+          });
+
+          loadedOffsetRef.current = offset + data.length;
+
+          // The first song makes the app usable immediately.
+          if (offset === 0) {
+            setCurrentSong(0);
+            setLoadingSongs(false);
+          }
+
+          // If the user pressed Next while waiting for the next song,
+          // start playing it as soon as it arrives.
+          if (pendingNextRef.current && newSongs.length > 0) {
+            const nextSongIndex = offset;
+
+            pendingNextRef.current = false;
+            setCurrentSong(nextSongIndex);
+            setPlaying(true);
+            setAudioError("");
+          }
+
+          offset += data.length;
         }
       } catch (error) {
-        if (!cancelled) {
-          setLibraryError(error.message || "Could not connect to ZING.");
+        if (error.name !== "AbortError" && !cancelled) {
+          // Only show a full-page error if the first song failed.
+          // Later background errors should not interrupt playback.
+          if (offset === 0) {
+            setLibraryError(
+              error.message || "Could not connect to ZING."
+            );
+          }
         }
       } finally {
+        backgroundLoadingRef.current = false;
+
         if (!cancelled) {
           setLoadingSongs(false);
         }
       }
     }
 
-    loadSongs();
+    loadSongsOneByOne();
 
     return () => {
       cancelled = true;
+      controller.abort();
+      backgroundLoadingRef.current = false;
     };
   }, []);
 
+  // Change audio source only when the selected song actually changes.
+  // Adding background songs will NOT reload or interrupt the current song.
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
@@ -258,7 +329,7 @@ export default function App() {
         setAudioError("Could not play this track. Check the audio file.");
       });
     }
-  }, [currentSong, songs]);
+  }, [song.src]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -301,6 +372,8 @@ export default function App() {
 
   function selectSong(index) {
     if (index < 0 || index >= songs.length) return;
+
+    pendingNextRef.current = false;
     setCurrentSong(index);
     setPlaying(true);
     setAudioError("");
@@ -477,9 +550,8 @@ export default function App() {
         item => item.id === nextQueueItem.songId
       );
 
-      setQueue(previous => previous.slice(1));
-
       if (nextIndex !== -1) {
+        setQueue(previous => previous.slice(1));
         selectSong(nextIndex);
         return;
       }
@@ -512,9 +584,27 @@ export default function App() {
       }
 
       selectSong(next);
-    } else {
-      selectSong((currentSong + 1) % songs.length);
+      return;
     }
+
+    const nextIndex = currentSong + 1;
+
+    if (nextIndex < songs.length) {
+      selectSong(nextIndex);
+      return;
+    }
+
+    // Wait for the next background-loaded song instead of restarting
+    // the current song when the user reaches the end of loaded songs.
+    if (backgroundLoadingRef.current) {
+      pendingNextRef.current = true;
+      setPlaying(false);
+      return;
+    }
+
+    // Library has reached its end.
+    setPlaying(false);
+    setCurrentTime(0);
   }
 
   function previousSong() {
@@ -533,7 +623,12 @@ export default function App() {
     if (repeat) {
       audioRef.current.currentTime = 0;
       audioRef.current.play().catch(() => setPlaying(false));
-    } else if (queue.length > 0 || shuffle || currentSong < songs.length - 1) {
+    } else if (
+      queue.length > 0 ||
+      shuffle ||
+      currentSong < songs.length - 1 ||
+      backgroundLoadingRef.current
+    ) {
       nextSong();
     } else {
       setPlaying(false);
@@ -1143,7 +1238,10 @@ export default function App() {
         </header>
 
         <div className="page-content">
-          {loadingSongs && <div className="notice">LOADING YOUR MUSIC...</div>}
+          {loadingSongs && songs.length === 0 && (
+            <div className="notice">LOADING YOUR MUSIC...</div>
+          )}
+
           {libraryError && <div className="error-notice">{libraryError}</div>}
 
           {!loadingSongs && !libraryError && songs.length === 0 && (
