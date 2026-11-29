@@ -5,7 +5,7 @@ import "./AdminDashboard.css";
 import "./Library.css";
 import MusicLibrary from "./MusicLibrary.jsx";
 
-const API_URL = "http://127.0.0.1:8000";
+const API_URL = "https://myweather-1-apiz.onrender.com";
 
 export default function App() {
   const [token, setToken] = useState(

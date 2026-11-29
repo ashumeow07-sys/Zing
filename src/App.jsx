@@ -10,7 +10,7 @@ import {
 import "./index.css";
 import SongRequest from "./SongRequest";
 
-const API_URL = "http://127.0.0.1:8000";
+const API_URL = "https://myweather-1-apiz.onrender.com";
 const LIKES_KEY = "zing_liked_songs";
 const PLAYLISTS_KEY = "zing_playlists";
 const QUEUE_KEY = "zing_queue";

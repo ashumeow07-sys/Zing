@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useState } from "react";
 import "./MusicLibrary.css";
 
-const API_URL = "http://127.0.0.1:8000";
+const API_URL = "https://myweather-1-apiz.onrender.com";
 
 const EMPTY_FORM = {
   title: "",

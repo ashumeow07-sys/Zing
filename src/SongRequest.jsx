@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { Music, Send, X, CheckCircle2, Check } from "lucide-react";
 
-const API_URL = "http://127.0.0.1:8000";
+const API_URL = "https://myweather-1-apiz.onrender.com";
 
 export default function SongRequest({
   search,
