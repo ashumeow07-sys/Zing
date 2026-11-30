@@ -2012,6 +2012,7 @@ function PlaylistCard({ playlist, index, count, onClick }) {
   );
 }
 
+
 function SongList({
   songs: list,
   onPlay,
@@ -2024,10 +2025,16 @@ function SongList({
 }) {
   return (
     <div className="song-list">
-      <div className="song-header">
+      <div
+        className="song-header"
+        style={{
+          display: "grid",
+          gridTemplateColumns: "34px minmax(0, 1fr) 112px",
+          alignItems: "center"
+        }}
+      >
         <span>#</span>
         <span>TRACK / ARTIST</span>
-        <span>TIME</span>
         <span>ACTIONS</span>
       </div>
 
@@ -2038,9 +2045,29 @@ function SongList({
         </div>
       ) : (
         list.map((item, index) => (
-          <div className="song-row" key={item.id}>
-            <button className="song-main" onClick={() => onPlay(item)}>
-              <span className="song-number">{String(index + 1).padStart(2, "0")}</span>
+          <div
+            className="song-row"
+            key={item.id}
+            style={{
+              display: "grid",
+              gridTemplateColumns: "minmax(0, 1fr) 112px",
+              alignItems: "center"
+            }}
+          >
+            <button
+              className="song-main"
+              onClick={() => onPlay(item)}
+              style={{
+                display: "grid",
+                gridTemplateColumns: "34px minmax(0, 1fr)",
+                alignItems: "center",
+                minWidth: 0,
+                width: "100%"
+              }}
+            >
+              <span className="song-number">
+                {String(index + 1).padStart(2, "0")}
+              </span>
 
               <div className="song-info">
                 <CoverArt song={item} className="song-cover" />
@@ -2049,8 +2076,6 @@ function SongList({
                   <span>{item.artist}</span>
                 </div>
               </div>
-
-              <span className="song-time">{item.time}</span>
             </button>
 
             <div className="song-actions">
@@ -2059,22 +2084,28 @@ function SongList({
                 onClick={() => onLike(item)}
                 title="Like song"
               >
-                <Heart size={16} fill={likedSongs.includes(item.id) ? "currentColor" : "none"} />
+                <Heart
+                  size={16}
+                  fill={likedSongs.includes(item.id) ? "currentColor" : "none"}
+                />
               </button>
 
-              <button
-                onClick={() => onQueue(item)}
-                title="Add to queue"
-              >
+              <button onClick={() => onQueue(item)} title="Add to queue">
                 <ListPlus size={17} />
               </button>
 
               {onRemove ? (
-                <button onClick={() => onRemove(item)} title="Remove from playlist">
+                <button
+                  onClick={() => onRemove(item)}
+                  title="Remove from playlist"
+                >
                   <X size={16} />
                 </button>
               ) : (
-                <button onClick={() => onAdd(item)} title="Add to playlist">
+                <button
+                  onClick={() => onAdd(item)}
+                  title="Add to playlist"
+                >
                   <Plus size={17} />
                 </button>
               )}
@@ -2085,3 +2116,4 @@ function SongList({
     </div>
   );
 }
+
