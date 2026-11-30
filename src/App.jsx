@@ -2,10 +2,10 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Home, Search, Library, Heart, Plus, Play, Pause,
-  SkipBack, SkipForward, Volume2, Shuffle, Repeat,
+  SkipBack, SkipForward, Shuffle, Repeat,
   MoreHorizontal, Music2, Compass, Clock3, Disc3,
   ListMusic, Trash2, Pencil, X, Headphones, Menu,
-  Check, CheckCircle2, ListPlus
+  Check, CheckCircle2, ListPlus, ChevronDown
 } from "lucide-react";
 import "./index.css";
 import SongRequest from "./SongRequest";
@@ -108,11 +108,14 @@ export default function App() {
   const [activeTab, setActiveTab] = useState("Home");
   const [currentSong, setCurrentSong] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const [audioRequested, setAudioRequested] = useState(false);
   const [search, setSearch] = useState("");
+  const [remoteSearchSongs, setRemoteSearchSongs] = useState([]);
+  const [searchLoading, setSearchLoading] = useState(false);
 
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
-  const [volume, setVolume] = useState(0.7);
+  const [volume] = useState(0.7);
   const [shuffle, setShuffle] = useState(false);
   const [repeat, setRepeat] = useState(false);
   const [audioError, setAudioError] = useState("");
@@ -134,6 +137,8 @@ export default function App() {
   const [newPlaylistName, setNewPlaylistName] = useState("");
 
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [showFullPlayer, setShowFullPlayer] = useState(false);
+  const touchStartYRef = useRef(null);
 
   const [showAddToPlaylist, setShowAddToPlaylist] = useState(false);
   const [songToAdd, setSongToAdd] = useState(null);
@@ -166,11 +171,17 @@ export default function App() {
     ? songs.filter(item => selectedPlaylist.songIds.includes(item.id))
     : [];
 
-  const filteredSongs = songs.filter(item =>
-    `${item.title} ${item.artist}`
-      .toLowerCase()
-      .includes(search.trim().toLowerCase())
-  );
+  const filteredSongs = (() => {
+    const query = search.trim().toLowerCase();
+    if (!query) return songs;
+
+    const matches = songs.filter(item =>
+      `${item.title} ${item.artist}`.toLowerCase().includes(query)
+    );
+    const knownIds = new Set(matches.map(item => item.id));
+    const remoteMatches = remoteSearchSongs.filter(item => !knownIds.has(item.id));
+    return [...matches, ...remoteMatches];
+  })();
 
   const targetPlaylist = playlists.find(
     playlist => playlist.id === targetPlaylistId
@@ -269,6 +280,7 @@ export default function App() {
 
             pendingNextRef.current = false;
             setCurrentSong(nextSongIndex);
+            setAudioRequested(true);
             setPlaying(true);
             setAudioError("");
           }
@@ -303,47 +315,75 @@ export default function App() {
     };
   }, []);
 
-  // Change audio source only when the selected song actually changes.
-  // Adding background songs will NOT reload or interrupt the current song.
+  // Search the complete server catalogue as well as metadata already loaded locally.
+  // This makes search work even while the quiet background catalogue scan is still running.
+  useEffect(() => {
+    const query = search.trim();
+    if (activeTab !== "Search" || !query) {
+      setRemoteSearchSongs([]);
+      setSearchLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(async () => {
+      setSearchLoading(true);
+      try {
+        const params = new URLSearchParams({ search: query, limit: "100", offset: "0" });
+        const response = await fetch(`${API_URL}/catalog/songs?${params.toString()}`, {
+          signal: controller.signal
+        });
+        if (!response.ok) throw new Error("Search is temporarily unavailable.");
+        const data = await response.json();
+        if (!Array.isArray(data)) throw new Error("Unexpected search response.");
+        setRemoteSearchSongs(data.map((item, index) => mapBackendSong(item, index)));
+      } catch (error) {
+        if (error.name !== "AbortError") setRemoteSearchSongs([]);
+      } finally {
+        if (!controller.signal.aborted) setSearchLoading(false);
+      }
+    }, 250);
+
+    return () => {
+      window.clearTimeout(timeoutId);
+      controller.abort();
+    };
+  }, [search, activeTab]);
+
+  // Audio is intentionally NOT requested while the site is only loading metadata.
+  // A source is assigned only after the user chooses Play Now.
+  // Appending metadata never changes song.id/src, so current playback stays untouched.
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
 
-    setCurrentTime(0);
-    setDuration(0);
-    setAudioError("");
-
-    if (!song.src) {
+    if (!audioRequested || !song.src) {
       audio.pause();
-      audio.removeAttribute("src");
-      audio.load();
+      if (!audioRequested) {
+        audio.removeAttribute("src");
+        audio.load();
+      }
       return;
     }
 
-    audio.src = song.src;
-    audio.load();
+    const currentSource = audio.getAttribute("src") || "";
+    if (currentSource !== song.src) {
+      setCurrentTime(0);
+      setDuration(0);
+      setAudioError("");
+      audio.src = song.src;
+      audio.load();
+    }
 
     if (playing) {
       audio.play().catch(() => {
         setPlaying(false);
         setAudioError("Could not play this track. Check the audio file.");
       });
-    }
-  }, [song.src]);
-
-  useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio || !song.src) return;
-
-    if (playing) {
-      audio.play().catch(() => {
-        setPlaying(false);
-        setAudioError("Could not play this track.");
-      });
     } else {
       audio.pause();
     }
-  }, [playing]);
+  }, [audioRequested, song.id, song.src, playing]);
 
   useEffect(() => {
     if (audioRef.current) {
@@ -375,13 +415,28 @@ export default function App() {
 
     pendingNextRef.current = false;
     setCurrentSong(index);
+    setAudioRequested(true);
     setPlaying(true);
     setAudioError("");
   }
 
   function playSong(selectedSong) {
     const index = songs.findIndex(item => item.id === selectedSong.id);
-    if (index !== -1) selectSong(index);
+    if (index !== -1) {
+      selectSong(index);
+      return;
+    }
+
+    // A server-side search result may arrive before the background catalogue scan.
+    // Put it at a stable index so concurrent metadata appends cannot select the wrong track.
+    setSongs(previous => {
+      if (previous.some(item => item.id === selectedSong.id)) return previous;
+      return [selectedSong, ...previous];
+    });
+    setCurrentSong(0);
+    setAudioRequested(true);
+    setPlaying(true);
+    setAudioError("");
   }
 
   function toggleLike(selectedSong) {
@@ -643,6 +698,20 @@ export default function App() {
       audioRef.current.currentTime = value;
       setCurrentTime(value);
     }
+  }
+
+  function handlePlayerTouchStart(event) {
+    touchStartYRef.current = event.touches?.[0]?.clientY ?? null;
+  }
+
+  function handlePlayerTouchEnd(event, expanded = false) {
+    const startY = touchStartYRef.current;
+    const endY = event.changedTouches?.[0]?.clientY;
+    touchStartYRef.current = null;
+    if (startY == null || endY == null) return;
+    const deltaY = endY - startY;
+    if (!expanded && deltaY < -55) setShowFullPlayer(true);
+    if (expanded && deltaY > 65) setShowFullPlayer(false);
   }
 
   function openPlaylist(playlist) {
@@ -1093,6 +1162,99 @@ export default function App() {
           background: rgba(255,100,100,.12);
         }
 
+        .full-player-overlay {
+          position: fixed;
+          inset: 0;
+          z-index: 250;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          overflow-y: auto;
+          padding: max(22px, env(safe-area-inset-top)) 24px max(28px, env(safe-area-inset-bottom));
+          color: #f4f8f4;
+          background: radial-gradient(ellipse at 50% 12%, rgba(95,190,125,.19), transparent 43%), linear-gradient(160deg,#111a15,#070a08 72%);
+          animation: zingFullPlayerIn .28s cubic-bezier(.2,.75,.25,1);
+        }
+        .full-player-top {
+          display: flex; align-items: center; justify-content: space-between;
+          width: min(100%, 650px); margin-bottom: clamp(24px,5vh,54px);
+        }
+        .full-player-top span { color:#91f5a9; font-size:10px; font-weight:850; letter-spacing:2px; }
+        .full-player-close {
+          display:grid; place-items:center; width:42px; height:42px; border-radius:50%;
+          border:1px solid rgba(255,255,255,.1); background:rgba(255,255,255,.05); color:#e9f1eb; cursor:pointer;
+        }
+        .full-player-art { width:min(66vw, min(390px, 43vh)); aspect-ratio:1; border-radius:24px; overflow:hidden;
+          box-shadow:0 28px 85px rgba(0,0,0,.55),0 0 55px rgba(120,255,155,.08); }
+        .full-player-art .cover-art { width:100%; height:100%; border-radius:inherit; font-size:clamp(70px,15vw,130px); }
+        .full-player-meta { width:min(100%,520px); display:flex; align-items:center; justify-content:space-between; gap:16px; margin-top:clamp(24px,5vh,42px); }
+        .full-player-meta > div { min-width:0; }
+        .full-player-meta h2 { margin:0; overflow:hidden; color:#f5f8f5; font-size:clamp(20px,4vw,29px); font-weight:800; letter-spacing:-.8px; text-overflow:ellipsis; white-space:nowrap; }
+        .full-player-meta p { margin:7px 0 0; color:#91a097; font-size:14px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+        .full-player-like { border:0; background:transparent; color:#aab6ae; cursor:pointer; }
+        .full-player-like.is-liked { color:#91f5a9; }
+        .full-player-progress { width:min(100%,520px); margin-top:28px; }
+        .full-player-progress input { width:100%; accent-color:#91f5a9; cursor:pointer; }
+        .full-player-times { display:flex; justify-content:space-between; color:#849188; font-size:11px; font-variant-numeric:tabular-nums; }
+        .full-player-controls { display:flex; align-items:center; justify-content:center; gap:clamp(18px,5vw,34px); margin-top:26px; }
+        .full-player-controls button { display:grid; place-items:center; width:42px; height:42px; border:0; background:transparent; color:#c1ccc4; cursor:pointer; }
+        .full-player-controls button.control-active { color:#91f5a9; }
+        .full-player-controls button.full-play { width:66px; height:66px; border-radius:50%; background:#91f5a9; color:#08110b; box-shadow:0 8px 35px rgba(145,245,169,.18); }
+        .full-player-bottom { display:flex; align-items:center; gap:12px; width:min(100%,360px); margin-top:28px; color:#9aa79e; }
+        .full-player-bottom input { flex:1; min-width:0; accent-color:#91f5a9; }
+        .full-player-hint { margin-top:auto; padding-top:30px; color:#59675e; font-size:10px; letter-spacing:1px; text-align:center; }
+        @keyframes zingFullPlayerIn { from { opacity:0; transform:translateY(22px); } to { opacity:1; transform:translateY(0); } }
+        @media (max-width:760px) {
+          .player-bar {
+            position: fixed !important;
+            left: 10px !important;
+            right: 10px !important;
+            bottom: calc(12px + env(safe-area-inset-bottom, 0px)) !important;
+            z-index: 180 !important;
+            display: flex !important;
+            align-items: center !important;
+            justify-content: space-between !important;
+            gap: 10px !important;
+            width: auto !important;
+            min-height: 68px !important;
+            padding: 9px 12px !important;
+            border: 1px solid rgba(145,245,169,.2) !important;
+            border-radius: 17px !important;
+            background: rgba(12,18,14,.97) !important;
+            box-shadow: 0 12px 35px rgba(0,0,0,.48) !important;
+            backdrop-filter: blur(18px);
+            touch-action: pan-y;
+          }
+          .player-bar .now-playing {
+            flex: 1 1 auto !important;
+            min-width: 0 !important;
+            cursor: pointer;
+          }
+          .player-bar .now-playing-info { min-width: 0 !important; }
+          .player-bar .now-playing-info strong,
+          .player-bar .now-playing-info span {
+            display: block;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+          }
+          .player-bar .player-cover { width: 46px !important; height: 46px !important; }
+          .player-bar .player-center { flex: 0 0 auto !important; width: auto !important; }
+          .player-bar .player-controls { gap: 0 !important; }
+          .player-bar .player-controls button:not(.main-play) { display: none !important; }
+          .player-bar .main-play { width: 42px !important; height: 42px !important; }
+          .player-bar .progress-row,
+          .player-bar .audio-error,
+          .player-bar .player-extra { display: none !important; }
+          /* Keep the page content at its natural height; the fixed mini-player must not create a blank clipping area. */
+          .full-player-overlay {
+            padding-top: max(18px, env(safe-area-inset-top, 0px));
+            padding-bottom: max(22px, env(safe-area-inset-bottom, 0px));
+          }
+          .full-player-art { width:min(76vw, 38vh); }
+          .full-player-top { margin-bottom:clamp(20px,4vh,36px); }
+        }
+
         @keyframes zingFadeIn {
           from { opacity: 0; }
           to { opacity: 1; }
@@ -1128,7 +1290,7 @@ export default function App() {
             setPlaying(false);
           }
         }}
-        preload="metadata"
+        preload="none"
       />
 
       <aside className={`sidebar ${mobileSidebarOpen ? "mobile-open" : ""}`}>
@@ -1258,7 +1420,9 @@ export default function App() {
                   <button
                     className="hero-button"
                     onClick={() => {
-                      if (songs.length) setPlaying(!playing);
+                      if (!songs.length) return;
+                      if (!audioRequested) selectSong(currentSong);
+                      else setPlaying(value => !value);
                     }}
                     disabled={!songs.length}
                   >
@@ -1336,7 +1500,7 @@ export default function App() {
               <SongRequest
                 search={search}
                 filteredSongs={filteredSongs}
-                loadingSongs={loadingSongs}
+                loadingSongs={searchLoading}
                 libraryError={libraryError}
                 renderSongList={renderSongList}
               />
@@ -1501,8 +1665,24 @@ export default function App() {
         </div>
       </main>
 
-      <footer className="player-bar">
-        <div className="now-playing">
+      <footer
+        className="player-bar"
+        onTouchStart={handlePlayerTouchStart}
+        onTouchEnd={event => handlePlayerTouchEnd(event, false)}
+      >
+        <div
+          className="now-playing"
+          role="button"
+          tabIndex={0}
+          onClick={() => setShowFullPlayer(true)}
+          onKeyDown={event => {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              setShowFullPlayer(true);
+            }
+          }}
+          aria-label={`Open player for ${song.title}`}
+        >
           <CoverArt song={song} className="player-cover" />
 
           <div className="now-playing-info">
@@ -1512,7 +1692,10 @@ export default function App() {
 
           <button
             className={`player-heart ${likedSongs.includes(song.id) ? "is-liked" : ""}`}
-            onClick={() => toggleLike(song)}
+            onClick={event => {
+              event.stopPropagation();
+              toggleLike(song);
+            }}
             aria-label="Toggle like"
           >
             <Heart size={18} fill={likedSongs.includes(song.id) ? "currentColor" : "none"} />
@@ -1527,7 +1710,11 @@ export default function App() {
             <button onClick={previousSong}>
               <SkipBack size={19} fill="currentColor" />
             </button>
-            <button className="main-play" onClick={() => songs.length && setPlaying(!playing)}>
+            <button className="main-play" onClick={() => {
+              if (!songs.length) return;
+              if (!audioRequested) selectSong(currentSong);
+              else setPlaying(value => !value);
+            }}>
               {playing
                 ? <Pause size={20} fill="currentColor" />
                 : <Play size={20} fill="currentColor" />
@@ -1570,18 +1757,68 @@ export default function App() {
             {queue.length > 0 && <span className="queue-count">{queue.length}</span>}
           </button>
 
-          <Volume2 size={18} />
-          <input
-            type="range"
-            min="0"
-            max="1"
-            step="0.01"
-            value={volume}
-            onChange={event => setVolume(Number(event.target.value))}
-            aria-label="Volume"
-          />
         </div>
       </footer>
+
+      {showFullPlayer && (
+        <section
+          className="full-player-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Now playing"
+          onTouchStart={handlePlayerTouchStart}
+          onTouchEnd={event => handlePlayerTouchEnd(event, true)}
+        >
+          <div className="full-player-top">
+            <span>NOW PLAYING</span>
+            <button type="button" className="full-player-close" onClick={() => setShowFullPlayer(false)} aria-label="Collapse player">
+              <ChevronDown size={23} />
+            </button>
+          </div>
+
+          <div className="full-player-art"><CoverArt song={song} /></div>
+
+          <div className="full-player-meta">
+            <div>
+              <h2>{song.title}</h2>
+              <p>{song.artist}</p>
+            </div>
+            <button
+              type="button"
+              className={`full-player-like ${likedSongs.includes(song.id) ? "is-liked" : ""}`}
+              onClick={() => toggleLike(song)}
+              aria-label="Toggle like"
+            >
+              <Heart size={25} fill={likedSongs.includes(song.id) ? "currentColor" : "none"} />
+            </button>
+          </div>
+
+          <div className="full-player-progress">
+            <input
+              type="range" min="0" max={duration || 100} step="0.1"
+              value={Math.min(currentTime, duration || 100)}
+              onChange={handleSeek} aria-label="Song progress"
+            />
+            <div className="full-player-times"><span>{formatTime(currentTime)}</span><span>{formatTime(duration)}</span></div>
+          </div>
+
+          <div className="full-player-controls">
+            <button className={shuffle ? "control-active" : ""} onClick={() => setShuffle(value => !value)} aria-label="Shuffle"><Shuffle size={21} /></button>
+            <button onClick={previousSong} aria-label="Previous song"><SkipBack size={25} fill="currentColor" /></button>
+            <button className="full-play" onClick={() => {
+              if (!songs.length) return;
+              if (!audioRequested) selectSong(currentSong);
+              else setPlaying(value => !value);
+            }} aria-label={playing ? "Pause" : "Play"}>
+              {playing ? <Pause size={27} fill="currentColor" /> : <Play size={27} fill="currentColor" />}
+            </button>
+            <button onClick={nextSong} aria-label="Next song"><SkipForward size={25} fill="currentColor" /></button>
+            <button className={repeat ? "control-active" : ""} onClick={() => setRepeat(value => !value)} aria-label="Repeat"><Repeat size={21} /></button>
+          </div>
+
+          <div className="full-player-hint">SWIPE DOWN OR TAP THE ARROW TO MINIMIZE</div>
+        </section>
+      )}
 
       {/* Add to Playlist Modal */}
       {showAddToPlaylist && songToAdd && (
