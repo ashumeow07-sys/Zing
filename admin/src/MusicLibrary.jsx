@@ -1,5 +1,5 @@
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import "./MusicLibrary.css";
 
 const API_URL = "https://myweather-1-apiz.onrender.com";
@@ -77,7 +77,33 @@ function formatDuration(seconds) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
+function filenameToTitle(filename = "") {
+  return filename
+    .replace(/\.[^/.]+$/, "")
+    .replace(/[_-]+/g, " ")
+    .trim();
+}
+
+function validAudioUrl(value) {
+  try {
+    const url = new URL(value);
+
+    return (
+      (url.protocol === "https:" || url.protocol === "http:") &&
+      Boolean(url.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function readResponse(response) {
+  return response.json().catch(() => ({}));
+}
+
 export default function MusicLibrary({ token, onBack }) {
+  const bulkFileInputRef = useRef(null);
+
   const [songs, setSongs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -98,8 +124,14 @@ export default function MusicLibrary({ token, onBack }) {
   const [artworkMessage, setArtworkMessage] = useState("");
   const [notice, setNotice] = useState("");
 
-  async function loadSongs() {
-    setLoading(true);
+  const [bulkUploading, setBulkUploading] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState("");
+  const [bulkError, setBulkError] = useState("");
+  const [bulkResults, setBulkResults] = useState([]);
+
+  async function loadSongs(showLoader = true) {
+    if (showLoader) setLoading(true);
+
     setError("");
 
     try {
@@ -127,7 +159,7 @@ export default function MusicLibrary({ token, onBack }) {
     } catch (err) {
       setError(err.message || "Unable to connect to the server.");
     } finally {
-      setLoading(false);
+      if (showLoader) setLoading(false);
     }
   }
 
@@ -195,6 +227,174 @@ export default function MusicLibrary({ token, onBack }) {
     }));
   }
 
+  function buildPayload(values) {
+    return {
+      title: values.title.trim(),
+      artists: splitValues(values.artists),
+      album: values.album.trim() || null,
+      genres: splitValues(values.genres),
+      moods: splitValues(values.moods),
+      language: values.language.trim() || null,
+      duration:
+        values.duration === "" ? null : Number(values.duration),
+      audio_path: values.audio_path.trim(),
+      artwork_path: values.artwork_path.trim() || null,
+      release_date: values.release_date || null,
+      track_number:
+        values.track_number === "" ? null : Number(values.track_number),
+      is_explicit: values.is_explicit,
+      is_published: values.is_published,
+      description: values.description.trim() || null,
+    };
+  }
+
+  async function uploadAudioFile(file) {
+    const formData = new FormData();
+    formData.append("file", file);
+
+    const response = await fetch(`${API_URL}/admin/uploads/audio`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      body: formData,
+    });
+
+    const result = await readResponse(response);
+
+    if (!response.ok) {
+      throw new Error(
+        result.detail || result.message || "Audio upload failed."
+      );
+    }
+
+    return result;
+  }
+
+  async function createSongFromUpload(result, file) {
+    const metadata = result.metadata || {};
+
+    const trackNumber = metadata.track_number
+      ? parseInt(String(metadata.track_number).split("/")[0], 10)
+      : null;
+
+    const releaseDate =
+      typeof metadata.release_date === "string" &&
+      /^\d{4}-\d{2}-\d{2}$/.test(metadata.release_date)
+        ? metadata.release_date
+        : null;
+
+    const title =
+      metadata.title?.trim() || filenameToTitle(file.name);
+
+    const artists = splitValues(namesToText(metadata.artists));
+
+    const payload = {
+      title,
+      artists: artists.length ? artists : ["Unknown Artist"],
+      album: metadata.album || null,
+      genres: splitValues(namesToText(metadata.genres)),
+      moods: [],
+      language: null,
+      duration: result.duration ?? null,
+      audio_path: result.audio_path,
+      artwork_path: null,
+      release_date: releaseDate,
+      track_number: Number.isInteger(trackNumber) ? trackNumber : null,
+      is_explicit: false,
+      is_published: false,
+      description: null,
+    };
+
+    const response = await fetch(`${API_URL}/catalog/songs`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const data = await readResponse(response);
+
+    if (!response.ok) {
+      throw new Error(
+        data.detail || data.message || "Could not create catalogue entry."
+      );
+    }
+
+    return data;
+  }
+
+  async function handleBulkUpload(event) {
+    const files = Array.from(event.target.files || []);
+
+    event.target.value = "";
+
+    if (!files.length) return;
+
+    if (editorOpen) {
+      setBulkError("Please close the song editor before bulk uploading.");
+      return;
+    }
+
+    setBulkUploading(true);
+    setBulkError("");
+    setBulkResults([]);
+    setNotice("");
+
+    const results = [];
+    let successful = 0;
+
+    try {
+      for (let index = 0; index < files.length; index += 1) {
+        const file = files[index];
+
+        setBulkProgress(
+          `Processing ${index + 1} of ${files.length}: ${file.name}`
+        );
+
+        try {
+          const extension = file.name.split(".").pop()?.toLowerCase();
+
+          if (!["mp3", "wav", "flac"].includes(extension)) {
+            throw new Error("Only MP3, WAV and FLAC files are supported.");
+          }
+
+          const uploaded = await uploadAudioFile(file);
+          await createSongFromUpload(uploaded, file);
+
+          successful += 1;
+
+          results.push({
+            name: file.name,
+            success: true,
+            message: "Added to catalogue as draft.",
+          });
+        } catch (err) {
+          results.push({
+            name: file.name,
+            success: false,
+            message: err.message || "Upload failed.",
+          });
+        }
+
+        setBulkResults([...results]);
+      }
+
+      setNotice(
+        `${successful} of ${files.length} songs successfully added to your catalogue.`
+      );
+
+      await loadSongs(false);
+    } catch (err) {
+      setBulkError(err.message || "Bulk upload could not be completed.");
+    } finally {
+      setBulkUploading(false);
+      setBulkProgress("");
+    }
+  }
+
   async function handleAudioUpload(event) {
     const file = event.target.files?.[0];
 
@@ -205,25 +405,7 @@ export default function MusicLibrary({ token, onBack }) {
     setUploadMessage("");
 
     try {
-      const formData = new FormData();
-      formData.append("file", file);
-
-      const response = await fetch(`${API_URL}/admin/uploads/audio`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-        body: formData,
-      });
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          result.detail || result.message || "Audio upload failed."
-        );
-      }
-
+      const result = await uploadAudioFile(file);
       const metadata = result.metadata || {};
 
       const trackNumber = metadata.track_number
@@ -240,7 +422,7 @@ export default function MusicLibrary({ token, onBack }) {
         ...previous,
         audio_path: result.audio_path || previous.audio_path,
         duration: result.duration ?? previous.duration,
-        title: metadata.title || previous.title,
+        title: metadata.title || previous.title || filenameToTitle(file.name),
         artists: namesToText(metadata.artists) || previous.artists,
         album: metadata.album || previous.album,
         genres: namesToText(metadata.genres) || previous.genres,
@@ -282,7 +464,7 @@ export default function MusicLibrary({ token, onBack }) {
         body: formData,
       });
 
-      const result = await response.json();
+      const result = await readResponse(response);
 
       if (!response.ok) {
         throw new Error(
@@ -306,34 +488,28 @@ export default function MusicLibrary({ token, onBack }) {
     }
   }
 
-  function buildPayload(values) {
-    return {
-      title: values.title.trim(),
-      artists: splitValues(values.artists),
-      album: values.album.trim() || null,
-      genres: splitValues(values.genres),
-      moods: splitValues(values.moods),
-      language: values.language.trim() || null,
-      duration:
-        values.duration === "" ? null : Number(values.duration),
-      audio_path: values.audio_path.trim(),
-      artwork_path: values.artwork_path.trim() || null,
-      release_date: values.release_date || null,
-      track_number:
-        values.track_number === "" ? null : Number(values.track_number),
-      is_explicit: values.is_explicit,
-      is_published: values.is_published,
-      description: values.description.trim() || null,
-    };
-  }
-
   async function saveSong(event) {
     event.preventDefault();
 
     if (uploading || uploadingArtwork) return;
 
     if (!form.audio_path.trim()) {
-      setUploadError("Please upload an audio file before saving.");
+      setUploadError("Please provide an audio file or direct audio URL.");
+      return;
+    }
+
+    const audioPath = form.audio_path.trim();
+
+    if (
+      (audioPath.startsWith("http://") || audioPath.startsWith("https://")) &&
+      !validAudioUrl(audioPath)
+    ) {
+      setUploadError("Please enter a valid HTTP or HTTPS audio URL.");
+      return;
+    }
+
+    if (!splitValues(form.artists).length) {
+      setUploadError("Please enter at least one artist name.");
       return;
     }
 
@@ -358,9 +534,9 @@ export default function MusicLibrary({ token, onBack }) {
         body: JSON.stringify(buildPayload(form)),
       });
 
-      if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
+      const data = await readResponse(response);
 
+      if (!response.ok) {
         throw new Error(
           data.detail ||
           data.message ||
@@ -382,7 +558,7 @@ export default function MusicLibrary({ token, onBack }) {
             : "New song saved as a draft successfully."
       );
 
-      await loadSongs();
+      await loadSongs(false);
     } catch (err) {
       setError(err.message || "Unable to save song.");
     } finally {
@@ -417,15 +593,16 @@ export default function MusicLibrary({ token, onBack }) {
         }
       );
 
+      const data = await readResponse(response);
+
       if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
         throw new Error(
           data.detail || "Could not change publication status."
         );
       }
 
       setNotice(`"${song.title}" ${action}ed successfully.`);
-      await loadSongs();
+      await loadSongs(false);
     } catch (err) {
       setError(err.message);
     }
@@ -451,13 +628,14 @@ export default function MusicLibrary({ token, onBack }) {
         }
       );
 
+      const data = await readResponse(response);
+
       if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
         throw new Error(data.detail || "Could not delete song.");
       }
 
       setNotice(`"${song.title}" was deleted.`);
-      await loadSongs();
+      await loadSongs(false);
     } catch (err) {
       setError(err.message);
     }
@@ -483,8 +661,8 @@ export default function MusicLibrary({ token, onBack }) {
           <button
             type="button"
             className="library-refresh"
-            onClick={loadSongs}
-            disabled={loading}
+            onClick={() => loadSongs()}
+            disabled={loading || bulkUploading}
           >
             ↻ Refresh
           </button>
@@ -493,6 +671,7 @@ export default function MusicLibrary({ token, onBack }) {
             type="button"
             className="library-add"
             onClick={openNewSong}
+            disabled={bulkUploading}
           >
             + Add New Song
           </button>
@@ -518,6 +697,97 @@ export default function MusicLibrary({ token, onBack }) {
             {songs.filter((song) => !song.is_published).length}
           </strong>
         </div>
+      </section>
+
+      {/* Bulk upload */}
+      <section
+        style={{
+          background: "#111a2d",
+          border: "1px solid #293653",
+          borderRadius: "15px",
+          padding: "22px",
+          marginBottom: "24px",
+        }}
+      >
+        <div style={{ marginBottom: "15px" }}>
+          <p className="library-eyebrow">MULTIPLE FILES</p>
+          <h2 style={{ margin: "0 0 8px", color: "#f0f3fa" }}>
+            Bulk audio upload
+          </h2>
+          <p style={{ color: "#8794ad", fontSize: "13px", margin: 0 }}>
+            Select multiple MP3, WAV or FLAC files. Each file will
+            automatically get its own draft entry in your catalogue.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          className="library-add"
+          onClick={() => bulkFileInputRef.current?.click()}
+          disabled={bulkUploading || loading}
+        >
+          {bulkUploading ? "Uploading..." : "＋ Select multiple audio files"}
+        </button>
+
+        <input
+          ref={bulkFileInputRef}
+          type="file"
+          accept=".mp3,.wav,.flac,audio/mpeg,audio/wav,audio/flac"
+          multiple
+          onChange={handleBulkUpload}
+          disabled={bulkUploading || loading}
+          style={{ display: "none" }}
+        />
+
+        {bulkUploading && (
+          <p style={{ color: "#b7c9ff", marginTop: "14px" }}>
+            {bulkProgress}
+          </p>
+        )}
+
+        {bulkError && (
+          <p style={{ color: "#ff7777", marginTop: "12px" }}>
+            {bulkError}
+          </p>
+        )}
+
+        {bulkResults.length > 0 && (
+          <div style={{ marginTop: "18px" }}>
+            <strong style={{ color: "#e9edf8", fontSize: "13px" }}>
+              Upload results
+            </strong>
+
+            <div
+              style={{
+                marginTop: "10px",
+                display: "grid",
+                gap: "8px",
+              }}
+            >
+              {bulkResults.map((result, index) => (
+                <div
+                  key={`${result.name}-${index}`}
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: "9px",
+                    background: "#091224",
+                    fontSize: "12px",
+                    color: result.success ? "#80d9bc" : "#ff9eae",
+                    overflowWrap: "anywhere",
+                  }}
+                >
+                  <strong>
+                    {result.success ? "✓ " : "✕ "}
+                    {result.name}
+                  </strong>
+                  <div style={{ marginTop: "4px", color: "#9eabc4" }}>
+                    {result.message}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </section>
 
       <section className="library-toolbar">
@@ -674,7 +944,7 @@ export default function MusicLibrary({ token, onBack }) {
             <header>
               <div>
                 <p className="library-eyebrow">CATALOG EDITOR</p>
-                <h2>{editingSong ? "Edit track" : "Upload new song"}</h2>
+                <h2>{editingSong ? "Edit track" : "Add new song"}</h2>
               </div>
 
               <button
@@ -688,11 +958,11 @@ export default function MusicLibrary({ token, onBack }) {
 
             <form onSubmit={saveSong}>
               <div className="audio-upload-section">
-                <h3>Audio file</h3>
+                <h3>Upload audio file</h3>
 
                 <p>
-                  Select an MP3, WAV or FLAC file. ZING will
-                  extract available metadata automatically.
+                  Select an MP3, WAV or FLAC file. Available metadata
+                  will be extracted automatically.
                 </p>
 
                 <input
@@ -702,21 +972,47 @@ export default function MusicLibrary({ token, onBack }) {
                   disabled={uploading || saving || uploadingArtwork}
                 />
 
-                {uploading && (
-                  <p>Uploading audio and extracting metadata...</p>
-                )}
+                {uploading && <p>Uploading audio and extracting metadata...</p>}
 
                 {uploadMessage && (
-                  <p style={{ color: "#79dba0" }}>
-                    {uploadMessage}
-                  </p>
+                  <p style={{ color: "#79dba0" }}>{uploadMessage}</p>
                 )}
 
                 {uploadError && (
-                  <p style={{ color: "#ff7777" }}>
-                    {uploadError}
-                  </p>
+                  <p style={{ color: "#ff7777" }}>{uploadError}</p>
                 )}
+              </div>
+
+              <div
+                style={{
+                  border: "1px solid #293653",
+                  borderRadius: "12px",
+                  padding: "15px",
+                  background: "#0b1427",
+                }}
+              >
+                <h3 style={{ marginTop: 0, color: "#e9edf8" }}>
+                  Or use a direct audio URL
+                </h3>
+
+                <p style={{ color: "#8794ad", fontSize: "12px" }}>
+                  Paste a direct MP3/WAV/FLAC file link. The audio will
+                  not be downloaded or uploaded to ZING.
+                </p>
+
+                <input
+                  name="audio_path"
+                  type="text"
+                  value={form.audio_path}
+                  onChange={updateField}
+                  placeholder="https://example.com/audio/song.mp3"
+                  required
+                />
+
+                <p style={{ color: "#8794ad", fontSize: "11px" }}>
+                  Use a direct audio file URL, not a YouTube or Spotify
+                  webpage link. Some hosts block external playback.
+                </p>
               </div>
 
               <div className="audio-upload-section">
@@ -750,20 +1046,14 @@ export default function MusicLibrary({ token, onBack }) {
                   disabled={uploadingArtwork || saving || uploading}
                 />
 
-                {uploadingArtwork && (
-                  <p>Uploading cover artwork...</p>
-                )}
+                {uploadingArtwork && <p>Uploading cover artwork...</p>}
 
                 {artworkMessage && (
-                  <p style={{ color: "#79dba0" }}>
-                    {artworkMessage}
-                  </p>
+                  <p style={{ color: "#79dba0" }}>{artworkMessage}</p>
                 )}
 
                 {artworkError && (
-                  <p style={{ color: "#ff7777" }}>
-                    {artworkError}
-                  </p>
+                  <p style={{ color: "#ff7777" }}>{artworkError}</p>
                 )}
               </div>
 
@@ -778,11 +1068,13 @@ export default function MusicLibrary({ token, onBack }) {
               </label>
 
               <label>
-                Artists (comma separated)
+                Artists (comma separated) *
                 <input
                   name="artists"
                   value={form.artists}
                   onChange={updateField}
+                  placeholder="Artist name"
+                  required
                 />
               </label>
 
@@ -855,16 +1147,6 @@ export default function MusicLibrary({ token, onBack }) {
                   />
                 </label>
               </div>
-
-              <label>
-                Audio path
-                <input
-                  name="audio_path"
-                  value={form.audio_path}
-                  onChange={updateField}
-                  required
-                />
-              </label>
 
               <label>
                 Artwork path
